@@ -284,26 +284,20 @@ class _BaseFin(AeroSurface):
             if self.airfoil[1] == "degrees":
                 clalpha2D_incompressible *= 180 / np.pi
 
-        # Correcting for compressible flow (apply Prandtl-Glauert correction)
-        clalpha2D = Function(lambda mach: clalpha2D_incompressible / self._beta(mach))
-
-        # Diederich's Planform Correlation Parameter
-        planform_correlation_parameter = (
-            2 * np.pi * self.AR / (clalpha2D * np.cos(self.gamma_c))
-        )
+        planform_numerator = 2 * np.pi * self.AR
+        planform_cosine = np.cos(self.gamma_c)
 
         # Lift coefficient derivative for a single fin
         def lift_source(mach):
+            # Prandtl-Glauert correction and Diederich's planform correlation.
+            clalpha2d = clalpha2D_incompressible / self._beta(mach)
+            planform = planform_numerator / (clalpha2d * planform_cosine)
             return (
-                clalpha2D(mach)
-                * planform_correlation_parameter(mach)
+                clalpha2d
+                * planform
                 * (self.Af / self.reference_area)
                 * np.cos(self.gamma_c)
-            ) / (
-                2
-                + planform_correlation_parameter(mach)
-                * np.sqrt(1 + (2 / planform_correlation_parameter(mach)) ** 2)
-            )
+            ) / (2 + planform * np.sqrt(1 + (2 / planform) ** 2))
 
         self.clalpha_single_fin = Function(
             lift_source,

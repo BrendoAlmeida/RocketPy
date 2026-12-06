@@ -1325,14 +1325,16 @@ class Flight:
             self.rocket.sensors, self.solution[-2][0], self.t
         )
 
+        if not len(overshootable_nodes):
+            return False
+
         # Add last time node (always skipped)
         overshootable_nodes.add_node(self.t, [], [], [])
 
-        if len(overshootable_nodes) < 1:
-            return False  # Early exit
-
         overshootable_nodes.sort()
         overshootable_nodes.merge()
+        if len(overshootable_nodes) == 1:
+            return False
 
         # Clear if necessary
         if overshootable_nodes[0].t == phase.t and phase.clear:
@@ -1341,11 +1343,18 @@ class Flight:
 
         # Feed overshootable time nodes trigger
         interpolator = phase.solver.dense_output()
+        states = None
+        if len(overshootable_nodes) > 2:
+            times = [node.t for _, node in self.time_iterator(overshootable_nodes)]
+            states = interpolator(times).T.copy()
+
         for overshootable_index, overshootable_node in self.time_iterator(
             overshootable_nodes
         ):
-            # Calculate state at node time
-            overshootable_node.y_sol = interpolator(overshootable_node.t)
+            if states is None:
+                overshootable_node.y_sol = interpolator(overshootable_node.t)
+            else:
+                overshootable_node.y_sol = states[overshootable_index]
 
             # Check for parachute triggers
             if self.__check_overshootable_parachute_triggers(
@@ -1873,6 +1882,21 @@ class Flight:
         )
         return alpha, beta, stream_mach, reynolds
 
+    def __drag_coefficient(
+        self, drag, rotation, stream, speed, mach, density, altitude, rates
+    ):
+        mach_evaluator = getattr(
+            getattr(drag, "source", None), "_rocketpy_mach_drag", None
+        )
+        if mach_evaluator is not None:
+            return mach_evaluator(mach)
+
+        viscosity = self.env.dynamic_viscosity.get_value_opt(altitude)
+        inputs = self.__compute_drag_7d_inputs(
+            rotation @ stream, speed, mach, density, viscosity
+        )
+        return drag(*inputs, *rates)
+
     def udot_rail1(self, t, u, post_processing=False):
         """Calculates derivative of u state vector with respect to time
         when rocket is flying in 1 DOF motion in the rail.
@@ -1913,18 +1937,23 @@ class Flight:
         free_stream_speed = abs(free_stream_velocity)
         free_stream_mach = free_stream_speed / self.env.speed_of_sound.get_value_opt(z)
         rho = self.env.density.get_value_opt(z)
-        stream_velocity_body = (
-            Matrix.transformation([e0, e1, e2, e3]).transpose @ free_stream_velocity
+        drag = self.rocket.power_on_drag_7d
+        mach_evaluator = getattr(
+            getattr(drag, "source", None), "_rocketpy_mach_drag", None
         )
-        dynamic_viscosity = self.env.dynamic_viscosity.get_value_opt(z)
-        alpha, beta, mach, reynolds = self.__compute_drag_7d_inputs(
-            stream_velocity_body,
-            free_stream_speed,
-            free_stream_mach,
-            rho,
-            dynamic_viscosity,
-        )
-        drag_coeff = self.rocket.power_on_drag_7d(alpha, beta, mach, reynolds, 0, 0, 0)
+        if mach_evaluator is None:
+            drag_coeff = self.__drag_coefficient(
+                drag,
+                Matrix.transformation([e0, e1, e2, e3]).transpose,
+                free_stream_velocity,
+                free_stream_speed,
+                free_stream_mach,
+                rho,
+                z,
+                (0, 0, 0),
+            )
+        else:
+            drag_coeff = mach_evaluator(free_stream_mach)
 
         # Calculate Forces
         pressure = self.env.pressure.get_value_opt(z)
@@ -2186,39 +2215,24 @@ class Flight:
         free_stream_velocity = Vector([wind_velocity_x - vx, wind_velocity_y - vy, -vz])
         free_stream_speed = abs(free_stream_velocity)
         free_stream_mach = free_stream_speed / speed_of_sound
-        stream_velocity_body = Kt @ free_stream_velocity
 
         # Determine aerodynamics forces
-        # Determine Drag Force
         rho = self.env.density.get_value_opt(z)
-        dynamic_viscosity = self.env.dynamic_viscosity.get_value_opt(z)
-        alpha, beta, mach, reynolds = self.__compute_drag_7d_inputs(
-            stream_velocity_body,
+        drag = (
+            self.rocket.power_on_drag_7d
+            if t < self.rocket.motor.burn_out_time
+            else self.rocket.power_off_drag_7d
+        )
+        drag_coeff = self.__drag_coefficient(
+            drag,
+            Kt,
+            free_stream_velocity,
             free_stream_speed,
             free_stream_mach,
             rho,
-            dynamic_viscosity,
+            z,
+            (omega1, omega2, omega3),
         )
-        if t < self.rocket.motor.burn_out_time:
-            drag_coeff = self.rocket.power_on_drag_7d(
-                alpha,
-                beta,
-                mach,
-                reynolds,
-                omega1,
-                omega2,
-                omega3,
-            )
-        else:
-            drag_coeff = self.rocket.power_off_drag_7d(
-                alpha,
-                beta,
-                mach,
-                reynolds,
-                omega1,
-                omega2,
-                omega3,
-            )
         R3 = -0.5 * rho * (free_stream_speed**2) * self.rocket.area * drag_coeff
         for air_brakes in self.rocket.air_brakes:
             if air_brakes.deployment_level > 0:
@@ -2464,25 +2478,21 @@ class Flight:
         free_stream_speed = abs(free_stream_velocity)
         speed_of_sound = self.env.speed_of_sound.get_value_opt(z)
         mach = free_stream_speed / speed_of_sound
-        stream_velocity_body = Kt @ free_stream_velocity
-        dynamic_viscosity = self.env.dynamic_viscosity.get_value_opt(z)
-        alpha, beta, mach, reynolds = self.__compute_drag_7d_inputs(
-            stream_velocity_body,
+        drag = (
+            self.rocket.power_on_drag_7d
+            if t < self.rocket.motor.burn_out_time
+            else self.rocket.power_off_drag_7d
+        )
+        cd = self.__drag_coefficient(
+            drag,
+            Kt,
+            free_stream_velocity,
             free_stream_speed,
             mach,
             rho,
-            dynamic_viscosity,
+            z,
+            (omega1, omega2, omega3),
         )
-
-        # Drag computation
-        if t < self.rocket.motor.burn_out_time:
-            cd = self.rocket.power_on_drag_7d(
-                alpha, beta, mach, reynolds, omega1, omega2, omega3
-            )
-        else:
-            cd = self.rocket.power_off_drag_7d(
-                alpha, beta, mach, reynolds, omega1, omega2, omega3
-            )
 
         R1, R2 = 0, 0
         R3 = -0.5 * rho * free_stream_speed**2 * self.rocket.area * cd
@@ -2712,15 +2722,6 @@ class Flight:
         free_stream_speed = abs(free_stream_velocity)
         speed_of_sound = self.env.speed_of_sound.get_value_opt(z)
         free_stream_mach = free_stream_speed / speed_of_sound
-        stream_velocity_body = Kt @ free_stream_velocity
-        dynamic_viscosity = self.env.dynamic_viscosity.get_value_opt(z)
-        alpha, beta, mach, reynolds = self.__compute_drag_7d_inputs(
-            stream_velocity_body,
-            free_stream_speed,
-            free_stream_mach,
-            rho,
-            dynamic_viscosity,
-        )
 
         if self.rocket.motor.burn_start_time < t < self.rocket.motor.burn_out_time:
             pressure = self.env.pressure.get_value_opt(z)
@@ -2729,26 +2730,20 @@ class Flight:
                 + self.rocket.motor.pressure_thrust(pressure),
                 0,
             )
-            drag_coeff = self.rocket.power_on_drag_7d(
-                alpha,
-                beta,
-                mach,
-                reynolds,
-                omega1,
-                omega2,
-                omega3,
-            )
+            drag = self.rocket.power_on_drag_7d
         else:
             net_thrust = 0
-            drag_coeff = self.rocket.power_off_drag_7d(
-                alpha,
-                beta,
-                mach,
-                reynolds,
-                omega1,
-                omega2,
-                omega3,
-            )
+            drag = self.rocket.power_off_drag_7d
+        drag_coeff = self.__drag_coefficient(
+            drag,
+            Kt,
+            free_stream_velocity,
+            free_stream_speed,
+            free_stream_mach,
+            rho,
+            z,
+            (omega1, omega2, omega3),
+        )
         R3 += -0.5 * rho * (free_stream_speed**2) * self.rocket.area * drag_coeff
         for air_brakes in self.rocket.air_brakes:
             if air_brakes.deployment_level > 0:

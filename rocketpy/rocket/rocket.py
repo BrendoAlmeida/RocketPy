@@ -2399,10 +2399,14 @@ class Rocket:
 
         # Helper: lift a 1D Mach-only source into the required 7D signature.
         def _wrap_mach_only_source(mach_source):
+            def mach_wrapper(
+                alpha, beta, mach, reynolds, pitch_rate, yaw_rate, roll_rate
+            ):
+                return mach_source(mach)
+
+            mach_wrapper._rocketpy_mach_drag = mach_source
             return Function(
-                lambda alpha, beta, mach, reynolds, pitch_rate, yaw_rate, roll_rate: (
-                    mach_source(mach)
-                ),
+                mach_wrapper,
                 inputs,
                 [coeff_name],
                 interpolation="linear",
@@ -2475,17 +2479,9 @@ class Rocket:
                 extrapolation="constant",
             )
 
-        # Case 4: scalar input means a constant drag coefficient in all conditions.
+        # Case 4: scalar input means a constant drag coefficient.
         if isinstance(input_data, (int, float)):
-            return Function(
-                lambda alpha, beta, mach, reynolds, pitch_rate, yaw_rate, roll_rate: (
-                    float(input_data)
-                ),
-                inputs,
-                [coeff_name],
-                interpolation="linear",
-                extrapolation="constant",
-            )
+            return _wrap_mach_only_source(lambda mach: float(input_data))
 
         # If is list/tuple try to pass it to a function.
         # If composed of lists/tuples len 2, then interpret as function of mach
@@ -2574,6 +2570,7 @@ class Rocket:
             ):
                 return csv_func(mach)
 
+            mach_wrapper._rocketpy_mach_drag = csv_func
             return Function(
                 mach_wrapper,
                 independent_vars,
@@ -2638,6 +2635,8 @@ class Rocket:
             selected_args = [args_by_name[col] for col in ordered_present_columns]
             return csv_func(*selected_args)
 
+        if ordered_present_columns == ["mach"]:
+            wrapper._rocketpy_mach_drag = csv_func
         return Function(
             wrapper,
             independent_vars,
