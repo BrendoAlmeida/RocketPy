@@ -908,6 +908,9 @@ class Flight:
             True if a parachute was triggered and the phase should break.
         """
         for parachute in node.parachutes:
+            if self.__should_skip_falling_only_trigger_on_rail(parachute):
+                continue
+
             # Calculate and save pressure signal
             (
                 noisy_pressure,
@@ -985,6 +988,16 @@ class Flight:
             return True
 
         return False
+
+    def __should_skip_falling_only_trigger_on_rail(self, parachute):
+        """Keep descent-triggered parachutes armed while the rocket is on the rail.
+
+        A brief negative vertical velocity before motor thrust takes hold is not
+        a free-flight descent while the rocket is constrained to the rail.
+        """
+        return len(self.out_of_rail_state) == 1 and getattr(
+            parachute, "_trigger_falling_only", False
+        )
 
     def __defer_trigger_on_rail(self, parachute, t):
         """Cancel a parachute trigger that fires before the rocket leaves the
@@ -1421,6 +1434,9 @@ class Flight:
             True if a parachute was triggered and the simulation should break.
         """
         for parachute in overshootable_node.parachutes:
+            if self.__should_skip_falling_only_trigger_on_rail(parachute):
+                continue
+
             is_ascending = overshootable_node.y_sol[5] >= 0
             trigger_falling_only = getattr(parachute, "_trigger_falling_only", False)
             trigger_needs_height = getattr(parachute, "_trigger_needs_height", True)
@@ -1457,7 +1473,10 @@ class Flight:
             ):
                 continue  # Check next parachute
 
-            # Remove parachute from flight parachutes
+            # Remove parachute from flight parachutes. An overshoot node can
+            # still contain one handled at an earlier node.
+            if parachute not in self.parachutes:
+                continue
             self.parachutes.remove(parachute)
 
             if self.__defer_trigger_on_rail(parachute, overshootable_node.t):

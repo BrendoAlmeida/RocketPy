@@ -1212,3 +1212,96 @@ def test_time_trigger_after_rail_exit_still_deploys(
     assert [(round(t, 6), p.name) for t, p in flight.parachute_events] == [
         (1.0, "early")
     ]
+
+
+@pytest.mark.parametrize("ode_solver", ["LSODA", "RK45"])
+def test_apogee_parachute_with_time_overshoot_and_termination(
+    calisto_motorless, cesaroni_m1670, example_plain_env, ode_solver
+):
+    """An apogee chute can coexist with termination at apogee and overshoot."""
+    rocket = _calisto_with_early_chute(calisto_motorless, cesaroni_m1670, "apogee")
+    rocket.parachutes.clear()
+    rocket.add_parachute(
+        "Drogue",
+        cd_s=0.285,
+        trigger="apogee",
+        sampling_rate=105,
+        lag=1,
+        noise=(0, 8.3, 0.5),
+    )
+    rocket.add_parachute(
+        "Main", cd_s=1.1, trigger=870, sampling_rate=105, lag=1, noise=(0, 8.3, 0.5)
+    )
+    flight = Flight(
+        rocket=rocket,
+        environment=example_plain_env,
+        rail_length=5.2,
+        inclination=85,
+        heading=0,
+        terminate_on_apogee=True,
+        max_time=600,
+        time_overshoot=True,
+        ode_solver=ode_solver,
+    )
+    assert flight.apogee_time > 0
+    assert np.isfinite(flight.apogee)
+
+
+def test_overshootable_handler_skips_parachute_already_triggered():
+    """A precomputed overshoot node can retain a chute handled at an earlier node."""
+    flight = object.__new__(Flight)
+    flight.parachutes = []
+    flight.sensors = []
+    flight.out_of_rail_state = np.array([0, 1])
+    parachute = SimpleNamespace(_trigger_falling_only=False, _trigger_needs_height=True)
+    node = SimpleNamespace(
+        parachutes=[parachute], y_sol=np.array([0, 0, 0, 0, 0, -1]), t=1.0
+    )
+    with (
+        patch.object(
+            Flight,
+            "_Flight__calculate_and_save_pressure_signals",
+            return_value=(1.0, 0.0),
+        ),
+        patch.object(Flight, "_evaluate_parachute_trigger", return_value=True),
+    ):
+        handled = flight._Flight__check_overshootable_parachute_triggers(
+            node, MagicMock(), 0, MagicMock(), 0, 0
+        )
+
+    assert handled is False
+    assert flight.parachutes == []
+
+
+@pytest.mark.parametrize("handler", ["normal", "overshoot"])
+def test_falling_only_chute_remains_armed_on_the_rail(handler):
+    """A negative rail velocity must not deploy a falling-only parachute."""
+    flight = object.__new__(Flight)
+    flight.sensors = []
+    flight.out_of_rail_state = np.array([0])
+    flight._triggered_on_rail = []
+    parachute = SimpleNamespace(trigger="apogee", _trigger_falling_only=True)
+    flight.parachutes = [parachute]
+    state = np.array([0, 0, 0, 0, 0, -0.01])
+    node = SimpleNamespace(parachutes=[parachute], t=0.019, y_sol=state)
+
+    with (
+        patch.object(
+            Flight, "_Flight__calculate_and_save_pressure_signals"
+        ) as pressure,
+        patch.object(Flight, "_evaluate_parachute_trigger") as trigger,
+    ):
+        if handler == "normal":
+            handled = flight._Flight__check_and_handle_parachute_triggers(
+                node, SimpleNamespace(derivative=MagicMock()), 0, 0
+            )
+        else:
+            handled = flight._Flight__check_overshootable_parachute_triggers(
+                node, MagicMock(), 0, SimpleNamespace(derivative=MagicMock()), 0, 0
+            )
+
+    assert handled is False
+    assert flight.parachutes == [parachute]
+    assert flight._triggered_on_rail == []
+    pressure.assert_not_called()
+    trigger.assert_not_called()
